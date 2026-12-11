@@ -26,6 +26,7 @@
 #include <display_device/windows/win_api_recovery.h>
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 namespace display_helper::v2 {
   namespace {
@@ -34,26 +35,48 @@ namespace display_helper::v2 {
       return SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && running;
     }
 
-    BOOL CALLBACK close_screensaver_window(HWND window, LPARAM) {
-      if (IsWindowVisible(window)) {
-        PostMessageW(window, WM_CLOSE, 0, 0);
+    bool is_screensaver_image(const std::wstring &path) {
+      if (path.size() < 4) {
+        return false;
       }
-      return TRUE;
+      return _wcsicmp(path.c_str() + path.size() - 4, L".scr") == 0;
     }
 
-    // Asks a running (non-secure) screen saver to exit. Windows runs it on its
-    // own "Screen-saver" desktop; everything there belongs to the screen saver.
-    // The class-name fallback covers savers built on scrnsave.lib that run on
-    // the default desktop. A secure saver hands off to the lock screen, which
-    // this cannot and must not bypass.
+    // Ends a running (non-secure) screen saver. On current Windows the saver
+    // has no window reachable from the user's desktop (closing windows on the
+    // "Screen-saver" desktop or the WindowsScreenSaverClass window does
+    // nothing), so terminate the .scr process in this session instead; Windows
+    // then switches input back to the default desktop. A secure saver hands
+    // off to the lock screen, which this cannot and must not bypass.
     void dismiss_screensaver() {
-      if (HDESK desktop = OpenDesktopW(L"Screen-saver", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS)) {
-        EnumDesktopWindows(desktop, close_screensaver_window, 0);
-        CloseDesktop(desktop);
+      DWORD own_session = 0;
+      if (!ProcessIdToSessionId(GetCurrentProcessId(), &own_session)) {
+        return;
       }
-      if (HWND window = FindWindowW(L"WindowsScreenSaverClass", nullptr)) {
-        PostMessageW(window, WM_CLOSE, 0, 0);
+      HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
       }
+      PROCESSENTRY32W entry {};
+      entry.dwSize = sizeof(entry);
+      for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (!is_screensaver_image(entry.szExeFile)) {
+          continue;
+        }
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(entry.th32ProcessID, &session) || session != own_session) {
+          continue;
+        }
+        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+        if (!process) {
+          continue;
+        }
+        if (TerminateProcess(process, 0)) {
+          BOOST_LOG(info) << "Display helper v2: ended screen saver process " << entry.th32ProcessID << '.';
+        }
+        CloseHandle(process);
+      }
+      CloseHandle(snapshot);
     }
 
     std::optional<std::u16string> monitor_path_to_utf16(const std::string &monitor_path) {
