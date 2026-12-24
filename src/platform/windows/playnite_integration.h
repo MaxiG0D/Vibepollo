@@ -145,6 +145,17 @@ namespace platf::playnite {
   bool get_icon_png_for_playnite_game(const std::string &playnite_id, std::string &out_path);
 
   /**
+   * @brief Retrieve a widescreen background/hero image path for a Playnite game if one exists.
+   *
+   * Prefers Playnite's reported BackgroundImage path and falls back to scanning the game's
+   * local Playnite media folder for a landscape image distinct from the cover/icon.
+   * @param playnite_id Playnite game identifier.
+   * @param out_path Receives the filesystem path to the image on success.
+   * @return `true` if a widescreen background image was found, `false` otherwise.
+   */
+  bool get_background_image_for_playnite_game(const std::string &playnite_id, std::string &out_path);
+
+  /**
    * @brief Look up a game's install directory cached from a prior "gameStarted" status message.
    *
    * Steam/URL-launched games frequently lack an executable or working directory in the library

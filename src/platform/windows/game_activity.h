@@ -79,4 +79,31 @@ namespace platf::game_activity {
   // target is already polling this capture rectangle. Falls back to a direct snapshot.
   foreground_app::state_t foreground_snapshot(const std::optional<RECT> &capture_rect = std::nullopt);
 
+  // Return the freshest cached foreground sample for an active capture display, or
+  // resolve `display_name` (e.g. `\\.\DISPLAY2`) to a capture rectangle and sample it.
+  foreground_app::state_t latest_foreground_snapshot(const std::string &display_name = {});
+
+  enum class content_probe_status_e : std::uint8_t {
+    inactive = 0,
+    waiting_settle,
+    black,
+    non_black,
+  };
+
+  struct content_probe_snapshot_t {
+    content_probe_status_e status {content_probe_status_e::inactive};
+    std::int64_t armed_elapsed_ms {0};
+    std::uint32_t consecutive_non_black {0};
+    std::uint32_t samples_recorded {0};
+    std::uint32_t last_hits {0};
+  };
+
+  // Host-side capture probe used by GET /api/launch-status to hold the client splash
+  // past post-launch black screens and spinning cursors. Zero overhead when disarmed.
+  void arm_launch_content_probe(std::uint64_t launch_token);
+  void disarm_launch_content_probe();
+  bool should_sample_launch_content_probe();
+  void record_launch_content_sample(bool non_black, std::uint32_t non_black_hits, std::uint32_t total_samples);
+  content_probe_snapshot_t launch_content_probe_snapshot(std::uint64_t launch_token);
+
 }  // namespace platf::game_activity

@@ -46,6 +46,166 @@ namespace platf::dxgi {
     std::atomic<uint64_t> g_wgc_slow_snapshot_locks {0};
     std::atomic<uint64_t> g_wgc_slow_snapshot_copies {0};
 
+    float fp16_to_float(const std::uint16_t bits) {
+      const std::uint32_t sign = (static_cast<std::uint32_t>(bits & 0x8000u)) << 16;
+      const std::uint32_t exp = (bits >> 10) & 0x1Fu;
+      const std::uint32_t mant = bits & 0x03FFu;
+      std::uint32_t f32 = 0;
+      if (exp == 0) {
+        if (mant == 0) {
+          f32 = sign;
+        } else {
+          float val = static_cast<float>(mant) / 1024.0f;
+          val *= (1.0f / 16384.0f);
+          return sign ? -val : val;
+        }
+      } else if (exp == 31) {
+        f32 = sign | 0x7F800000u | (mant << 13);
+      } else {
+        f32 = sign | ((exp + 112u) << 23) | (mant << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &f32, sizeof(out));
+      return out;
+    }
+
+    // Samples an 8x6 grid across the center 60% of `src` (excluding the center cursor dead-zone
+    // and all corners/edges where ReShade, Steam, or Windows overlays appear).
+    // Returns false if staging copy could not be queued.
+    bool queue_wgc_center_grid_copy(
+      ID3D11Device *device,
+      ID3D11DeviceContext *ctx,
+      ID3D11Texture2D *src,
+      texture2d_t &staging_out,
+      DXGI_FORMAT &format_out
+    ) {
+      if (!device || !ctx || !src) {
+        return false;
+      }
+      D3D11_TEXTURE2D_DESC src_desc {};
+      src->GetDesc(&src_desc);
+      if (src_desc.Width < 32 || src_desc.Height < 32) {
+        return false;
+      }
+
+      constexpr UINT kGridW = 8;
+      constexpr UINT kGridH = 6;
+
+      D3D11_TEXTURE2D_DESC staging_desc {};
+      staging_desc.Width = kGridW;
+      staging_desc.Height = kGridH;
+      staging_desc.MipLevels = 1;
+      staging_desc.ArraySize = 1;
+      staging_desc.Format = src_desc.Format;
+      staging_desc.SampleDesc.Count = 1;
+      staging_desc.Usage = D3D11_USAGE_STAGING;
+      staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      ID3D11Texture2D *raw_staging = nullptr;
+      if (FAILED(device->CreateTexture2D(&staging_desc, nullptr, &raw_staging)) || !raw_staging) {
+        return false;
+      }
+      staging_out.reset(raw_staging);
+      format_out = src_desc.Format;
+
+      for (UINT gy = 0; gy < kGridH; ++gy) {
+        const double fy = 0.20 + (0.60 * static_cast<double>(gy)) / static_cast<double>(kGridH - 1);
+        const UINT py = std::min(src_desc.Height - 1, static_cast<UINT>(fy * static_cast<double>(src_desc.Height)));
+        for (UINT gx = 0; gx < kGridW; ++gx) {
+          const double fx = 0.20 + (0.60 * static_cast<double>(gx)) / static_cast<double>(kGridW - 1);
+          const UINT px = std::min(src_desc.Width - 1, static_cast<UINT>(fx * static_cast<double>(src_desc.Width)));
+          D3D11_BOX box {px, py, 0, px + 1, py + 1, 1};
+          ctx->CopySubresourceRegion(staging_out.get(), 0, gx, gy, 0, src, 0, &box);
+        }
+      }
+      ctx->Flush();
+      return true;
+    }
+
+    void evaluate_wgc_center_grid_staging(
+      ID3D11DeviceContext *ctx,
+      ID3D11Texture2D *staging,
+      const DXGI_FORMAT format
+    ) {
+      if (!ctx || !staging) {
+        return;
+      }
+      D3D11_MAPPED_SUBRESOURCE mapped {};
+      if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+        return;
+      }
+      auto unmap_guard = util::fail_guard([ctx, staging]() {
+        ctx->Unmap(staging, 0);
+      });
+
+      constexpr UINT kGridW = 8;
+      constexpr UINT kGridH = 6;
+      std::uint32_t hits = 0;
+      std::uint32_t total = 0;
+      bool supported_format = true;
+
+      for (UINT gy = 0; gy < kGridH; ++gy) {
+        const auto *row = static_cast<const std::uint8_t *>(mapped.pData) + gy * mapped.RowPitch;
+        for (UINT gx = 0; gx < kGridW; ++gx) {
+          // Skip the center 2x2 cells so a centered spinning Windows cursor never false-triggers.
+          if ((gx == 3 || gx == 4) && (gy == 2 || gy == 3)) {
+            continue;
+          }
+          ++total;
+
+          bool bright = false;
+          switch (format) {
+            case DXGI_FORMAT_B8G8R8A8_UNORM:
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            case DXGI_FORMAT_B8G8R8X8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM:
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: {
+              const auto *px = row + gx * 4;
+              const std::uint8_t peak = std::max({px[0], px[1], px[2]});
+              bright = peak > 26;
+              break;
+            }
+            case DXGI_FORMAT_R10G10B10A2_UNORM: {
+              std::uint32_t packed = 0;
+              std::memcpy(&packed, row + gx * 4, sizeof(packed));
+              const std::uint32_t r = packed & 0x3FFu;
+              const std::uint32_t g = (packed >> 10) & 0x3FFu;
+              const std::uint32_t b = (packed >> 20) & 0x3FFu;
+              bright = std::max({r, g, b}) > 104u;
+              break;
+            }
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+              std::uint16_t rgba[4] = {};
+              std::memcpy(rgba, row + gx * 8, sizeof(rgba));
+              const float r = std::fabs(fp16_to_float(rgba[0]));
+              const float g = std::fabs(fp16_to_float(rgba[1]));
+              const float b = std::fabs(fp16_to_float(rgba[2]));
+              bright = std::max({r, g, b}) > 0.03f;
+              break;
+            }
+            default:
+              supported_format = false;
+              break;
+          }
+          if (!supported_format) {
+            break;
+          }
+          if (bright) {
+            ++hits;
+          }
+        }
+        if (!supported_format) {
+          break;
+        }
+      }
+
+      if (!supported_format) {
+        platf::game_activity::record_launch_content_sample(true, total, total);
+        return;
+      }
+      platf::game_activity::record_launch_content_sample(hits >= 3, hits, total);
+    }
+
     class adapter_luid_override_guard {
     public:
       explicit adapter_luid_override_guard(const std::optional<LUID> &luid) {
@@ -358,6 +518,17 @@ namespace platf::dxgi {
           note_wgc_desktop_switch();
           return capture_e::reinit;
         }
+        if (platf::game_activity::should_sample_launch_content_probe()) {
+          texture2d_t staging;
+          DXGI_FORMAT staging_fmt = DXGI_FORMAT_UNKNOWN;
+          bool copied = false;
+          _ipc_session->with_shared_texture_locked([&](ID3D11Texture2D *shared_tex) {
+            copied = queue_wgc_center_grid_copy(device.get(), device_ctx.get(), shared_tex, staging, staging_fmt);
+          });
+          if (copied) {
+            evaluate_wgc_center_grid_staging(device_ctx.get(), staging.get(), staging_fmt);
+          }
+        }
         if (_constant_frame_rate) {
           return forward_cached_wgc_frame(_last_cached_frame, img_out);
         }
@@ -459,11 +630,22 @@ namespace platf::dxgi {
     const auto copy_submit = std::chrono::steady_clock::now() - copy_start;
     d3d_img->blank = false;
 
+    texture2d_t probe_staging;
+    DXGI_FORMAT probe_format = DXGI_FORMAT_UNKNOWN;
+    bool probe_copied = false;
+    if (platf::game_activity::should_sample_launch_content_probe()) {
+      probe_copied = queue_wgc_center_grid_copy(device.get(), device_ctx.get(), src.get(), probe_staging, probe_format);
+    }
+
     // Release the shared IPC mutex immediately after queueing the copy. The
     // GPU work is fenced through the keyed-mutex / encoder pipeline, so the
     // helper is free to publish the next frame as soon as we drop this mutex.
     _ipc_session->release();
     _frame_locked = false;
+
+    if (probe_copied) {
+      evaluate_wgc_center_grid_staging(device_ctx.get(), probe_staging.get(), probe_format);
+    }
 
     // The composition time; the send path refines it for RTP once the game's
     // present events have been delivered.
@@ -563,6 +745,18 @@ namespace platf::dxgi {
       return claim_status;
     }
     d3d_img->direct_frame_id = frame_id;
+
+    if (platf::game_activity::should_sample_launch_content_probe()) {
+      texture2d_t staging;
+      DXGI_FORMAT staging_fmt = DXGI_FORMAT_UNKNOWN;
+      bool copied = false;
+      _ipc_session->with_shared_texture_locked([&](ID3D11Texture2D *shared_tex) {
+        copied = queue_wgc_center_grid_copy(device.get(), device_ctx.get(), shared_tex, staging, staging_fmt);
+      });
+      if (copied) {
+        evaluate_wgc_center_grid_staging(device_ctx.get(), staging.get(), staging_fmt);
+      }
+    }
 
     const auto host_processing_timestamp = std::chrono::steady_clock::now();
     const auto host_processing_qpc = qpc_counter();

@@ -298,6 +298,192 @@ namespace platf::game_activity {
     return foreground_app::snapshot(capture_rect);
   }
 
+  foreground_app::state_t latest_foreground_snapshot(const std::string &display_name) {
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::scoped_lock lock {g_foreground_cache_mutex};
+      const cached_foreground_t *freshest = nullptr;
+      for (const auto &entry : g_foreground_cache) {
+        if (now - entry.sampled_at <= FOREGROUND_CACHE_LIFETIME) {
+          if (!freshest || entry.sampled_at > freshest->sampled_at) {
+            freshest = &entry;
+          }
+        }
+      }
+      if (freshest) {
+        return freshest->state;
+      }
+    }
+
+    if (!display_name.empty()) {
+      const int wide_len = MultiByteToWideChar(
+        CP_UTF8, 0, display_name.data(), static_cast<int>(display_name.size()), nullptr, 0
+      );
+      if (wide_len > 0) {
+        std::wstring wide_name(static_cast<std::size_t>(wide_len), L'\0');
+        MultiByteToWideChar(
+          CP_UTF8, 0, display_name.data(), static_cast<int>(display_name.size()), wide_name.data(), wide_len
+        );
+        DEVMODEW dm {};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsExW(wide_name.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+          RECT rect {
+            dm.dmPosition.x,
+            dm.dmPosition.y,
+            dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth),
+            dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight),
+          };
+          return foreground_snapshot(rect);
+        }
+      }
+    }
+
+    return foreground_snapshot(std::nullopt);
+  }
+
+  namespace {
+    constexpr auto CONTENT_PROBE_SAMPLE_INTERVAL = 120ms;
+    constexpr auto CONTENT_PROBE_SETTLE_DELAY = 750ms;
+    constexpr auto CONTENT_PROBE_IDLE_EXPIRY = 5000ms;
+    constexpr std::uint32_t CONTENT_PROBE_REQUIRED_CONSECUTIVE = 2;
+
+    struct launch_content_probe_state_t {
+      std::uint64_t token {0};
+      bool armed {false};
+      bool confirmed_non_black {false};
+      std::chrono::steady_clock::time_point armed_at {};
+      std::chrono::steady_clock::time_point last_polled_at {};
+      std::chrono::steady_clock::time_point last_sampled_at {};
+      std::uint32_t consecutive_non_black {0};
+      std::uint32_t samples_recorded {0};
+      std::uint32_t last_hits {0};
+      std::uint32_t last_total {0};
+    };
+
+    std::atomic_bool g_content_probe_armed {false};
+    std::mutex g_content_probe_mutex;
+    launch_content_probe_state_t g_content_probe;
+  }  // namespace
+
+  void arm_launch_content_probe(const std::uint64_t launch_token) {
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock {g_content_probe_mutex};
+    if (g_content_probe.token != launch_token) {
+      g_content_probe = launch_content_probe_state_t {};
+      g_content_probe.token = launch_token;
+      g_content_probe.armed = true;
+      g_content_probe.armed_at = now;
+      g_content_probe.last_polled_at = now;
+      g_content_probe_armed.store(true, std::memory_order_release);
+      BOOST_LOG(info) << "LaunchStatus: armed WGC non-black frame probe (token=" << launch_token << ")";
+      return;
+    }
+    g_content_probe.last_polled_at = now;
+    if (!g_content_probe.confirmed_non_black && !g_content_probe.armed) {
+      g_content_probe.armed = true;
+      g_content_probe.armed_at = now;
+      g_content_probe_armed.store(true, std::memory_order_release);
+    }
+  }
+
+  void disarm_launch_content_probe() {
+    if (!g_content_probe_armed.load(std::memory_order_relaxed)) {
+      return;
+    }
+    std::scoped_lock lock {g_content_probe_mutex};
+    g_content_probe.armed = false;
+    g_content_probe_armed.store(false, std::memory_order_release);
+  }
+
+  bool should_sample_launch_content_probe() {
+    if (!g_content_probe_armed.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock {g_content_probe_mutex};
+    if (!g_content_probe.armed || g_content_probe.confirmed_non_black) {
+      g_content_probe_armed.store(false, std::memory_order_release);
+      return false;
+    }
+    if (now - g_content_probe.last_polled_at > CONTENT_PROBE_IDLE_EXPIRY) {
+      g_content_probe.armed = false;
+      g_content_probe_armed.store(false, std::memory_order_release);
+      return false;
+    }
+    if (g_content_probe.last_sampled_at != std::chrono::steady_clock::time_point {} &&
+        now - g_content_probe.last_sampled_at < CONTENT_PROBE_SAMPLE_INTERVAL) {
+      return false;
+    }
+    g_content_probe.last_sampled_at = now;
+    return true;
+  }
+
+  void record_launch_content_sample(
+    const bool non_black,
+    const std::uint32_t non_black_hits,
+    const std::uint32_t total_samples
+  ) {
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock {g_content_probe_mutex};
+    if (!g_content_probe.armed || g_content_probe.confirmed_non_black) {
+      return;
+    }
+    ++g_content_probe.samples_recorded;
+    g_content_probe.last_hits = non_black_hits;
+    g_content_probe.last_total = total_samples;
+
+    // Wait past the initial settle window so an in-flight pre-game desktop/launcher frame
+    // right as the game window appears cannot trigger early before the swapchain clears to black.
+    if (now - g_content_probe.armed_at < CONTENT_PROBE_SETTLE_DELAY) {
+      g_content_probe.consecutive_non_black = 0;
+      return;
+    }
+
+    if (non_black) {
+      ++g_content_probe.consecutive_non_black;
+      if (g_content_probe.consecutive_non_black >= CONTENT_PROBE_REQUIRED_CONSECUTIVE) {
+        g_content_probe.confirmed_non_black = true;
+        g_content_probe.armed = false;
+        g_content_probe_armed.store(false, std::memory_order_release);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          now - g_content_probe.armed_at
+        ).count();
+        BOOST_LOG(info) << "LaunchStatus: WGC probe confirmed non-black game content after "
+                        << elapsed_ms << "ms (hits=" << non_black_hits << "/" << total_samples
+                        << ", samples=" << g_content_probe.samples_recorded << ")";
+      }
+    } else {
+      g_content_probe.consecutive_non_black = 0;
+    }
+  }
+
+  content_probe_snapshot_t launch_content_probe_snapshot(const std::uint64_t launch_token) {
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock {g_content_probe_mutex};
+    content_probe_snapshot_t out;
+    if (g_content_probe.token != launch_token) {
+      return out;
+    }
+    g_content_probe.last_polled_at = now;
+    out.armed_elapsed_ms = std::max<std::int64_t>(
+      0,
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - g_content_probe.armed_at).count()
+    );
+    out.consecutive_non_black = g_content_probe.consecutive_non_black;
+    out.samples_recorded = g_content_probe.samples_recorded;
+    out.last_hits = g_content_probe.last_hits;
+    if (g_content_probe.confirmed_non_black) {
+      out.status = content_probe_status_e::non_black;
+    } else if (!g_content_probe.armed) {
+      out.status = content_probe_status_e::inactive;
+    } else if (now - g_content_probe.armed_at < CONTENT_PROBE_SETTLE_DELAY) {
+      out.status = content_probe_status_e::waiting_settle;
+    } else {
+      out.status = content_probe_status_e::black;
+    }
+    return out;
+  }
+
   struct refresh_target_t::impl_t {
     explicit impl_t(refresh_target_options_t options):
         options {std::move(options)},

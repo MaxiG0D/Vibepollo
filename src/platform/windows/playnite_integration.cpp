@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <KnownFolders.h>
 #include <mutex>
@@ -1707,6 +1708,249 @@ namespace platf::playnite {
     }
     inst->ensure_started_for_api();
     return inst->set_game_cover(playnite_id, image_path);
+  }
+
+  namespace {
+    bool read_image_dimensions(const std::filesystem::path &path, std::uint32_t &width, std::uint32_t &height) {
+      width = 0;
+      height = 0;
+      std::ifstream file(path, std::ios::binary);
+      if (!file.is_open()) {
+        return false;
+      }
+
+      unsigned char header[32] = {};
+      file.read(reinterpret_cast<char *>(header), sizeof(header));
+      const auto read_count = static_cast<std::size_t>(file.gcount());
+      if (read_count < 24) {
+        return false;
+      }
+
+      auto be16 = [](const unsigned char *p) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(p[0]) << 8) | static_cast<std::uint32_t>(p[1]);
+      };
+      auto be32 = [](const unsigned char *p) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(p[0]) << 24) |
+               (static_cast<std::uint32_t>(p[1]) << 16) |
+               (static_cast<std::uint32_t>(p[2]) << 8) |
+               static_cast<std::uint32_t>(p[3]);
+      };
+      auto le16 = [](const unsigned char *p) -> std::uint32_t {
+        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8);
+      };
+      auto le24 = [](const unsigned char *p) -> std::uint32_t {
+        return static_cast<std::uint32_t>(p[0]) |
+               (static_cast<std::uint32_t>(p[1]) << 8) |
+               (static_cast<std::uint32_t>(p[2]) << 16);
+      };
+      auto le32 = [](const unsigned char *p) -> std::uint32_t {
+        return static_cast<std::uint32_t>(p[0]) |
+               (static_cast<std::uint32_t>(p[1]) << 8) |
+               (static_cast<std::uint32_t>(p[2]) << 16) |
+               (static_cast<std::uint32_t>(p[3]) << 24);
+      };
+
+      // PNG
+      static constexpr unsigned char kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+      if (std::memcmp(header, kPngSig, 8) == 0 && std::memcmp(header + 12, "IHDR", 4) == 0) {
+        width = be32(header + 16);
+        height = be32(header + 20);
+        return width > 0 && height > 0;
+      }
+
+      // WebP
+      if (read_count >= 30 && std::memcmp(header, "RIFF", 4) == 0 && std::memcmp(header + 8, "WEBP", 4) == 0) {
+        if (std::memcmp(header + 12, "VP8X", 4) == 0) {
+          width = 1 + le24(header + 24);
+          height = 1 + le24(header + 27);
+          return width > 0 && height > 0;
+        }
+        if (std::memcmp(header + 12, "VP8 ", 4) == 0 && header[23] == 0x9D && header[24] == 0x01 && header[25] == 0x2A) {
+          width = le16(header + 26) & 0x3FFFu;
+          height = le16(header + 28) & 0x3FFFu;
+          return width > 0 && height > 0;
+        }
+        if (std::memcmp(header + 12, "VP8L", 4) == 0 && header[20] == 0x2F) {
+          const std::uint32_t bits = le32(header + 21);
+          width = 1 + (bits & 0x3FFFu);
+          height = 1 + ((bits >> 14) & 0x3FFFu);
+          return width > 0 && height > 0;
+        }
+      }
+
+      // JPEG
+      if (header[0] == 0xFF && header[1] == 0xD8) {
+        file.clear();
+        file.seekg(2, std::ios::beg);
+        int safety_segments = 0;
+        while (file.good() && safety_segments++ < 512) {
+          int ch = file.get();
+          while (ch == 0xFF) {
+            ch = file.get();
+          }
+          if (ch == EOF) {
+            break;
+          }
+          const unsigned char marker = static_cast<unsigned char>(ch);
+          if (marker == 0xD9 || marker == 0xDA) {
+            break;
+          }
+          if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+          }
+          unsigned char len_bytes[2] = {};
+          file.read(reinterpret_cast<char *>(len_bytes), 2);
+          if (file.gcount() != 2) {
+            break;
+          }
+          const std::uint32_t seg_len = be16(len_bytes);
+          if (seg_len < 2) {
+            break;
+          }
+          const bool is_sof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+          if (is_sof && seg_len >= 7) {
+            unsigned char sof[5] = {};
+            file.read(reinterpret_cast<char *>(sof), 5);
+            if (file.gcount() == 5) {
+              height = be16(sof + 1);
+              width = be16(sof + 3);
+              return width > 0 && height > 0;
+            }
+            break;
+          }
+          file.seekg(static_cast<std::streamoff>(seg_len - 2), std::ios::cur);
+        }
+      }
+      return false;
+    }
+
+    std::filesystem::path utf8_path(const std::string &value) {
+      return std::filesystem::path(
+        reinterpret_cast<const char8_t *>(value.data()),
+        reinterpret_cast<const char8_t *>(value.data() + value.size())
+      );
+    }
+
+    bool is_supported_backdrop_extension(const std::filesystem::path &path) {
+      auto ext = path.extension().string();
+      std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp";
+    }
+  }  // namespace
+
+  bool get_background_image_for_playnite_game(const std::string &playnite_id, std::string &out_path) {
+    out_path.clear();
+    if (playnite_id.empty()) {
+      return false;
+    }
+
+    std::string explicit_bg;
+    std::string box_art_path;
+    std::string icon_path;
+
+    if (auto inst = g_instance.load(std::memory_order_acquire)) {
+      std::vector<platf::playnite::Game> copy;
+      inst->snapshot_games(copy);
+      for (const auto &g : copy) {
+        if (g.id == playnite_id) {
+          explicit_bg = g.background_image_path;
+          box_art_path = g.box_art_path;
+          icon_path = g.icon_path;
+          break;
+        }
+      }
+    }
+
+    std::error_code ec;
+    if (!explicit_bg.empty()) {
+      const std::filesystem::path p = utf8_path(explicit_bg);
+      if (std::filesystem::is_regular_file(p, ec) && is_supported_backdrop_extension(p)) {
+        out_path = p.generic_string();
+        return true;
+      }
+    }
+
+    // Fallback: locate the game's Playnite media directory and pick the largest landscape image
+    // distinct from cover/icon art. Works even before Playnite reloads an updated plugin DLL.
+    std::filesystem::path media_dir;
+    if (!box_art_path.empty()) {
+      const auto parent = utf8_path(box_art_path).parent_path();
+      if (std::filesystem::is_directory(parent, ec)) {
+        media_dir = parent;
+      }
+    }
+    if (media_dir.empty()) {
+      std::string ext_dir;
+      if (get_extension_target_dir(ext_dir) && !ext_dir.empty()) {
+        // get_extension_target_dir returns "<PlayniteRoot>/Extensions/SunshinePlaynite"
+        // (two levels below the Playnite data root). Check both grandparent and parent.
+        const auto ext_path = utf8_path(ext_dir);
+        const std::filesystem::path candidates[] = {
+          ext_path.parent_path().parent_path() / "library" / "files" / playnite_id,
+          ext_path.parent_path() / "library" / "files" / playnite_id,
+        };
+        for (const auto &candidate : candidates) {
+          ec.clear();
+          if (std::filesystem::is_directory(candidate, ec)) {
+            media_dir = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (media_dir.empty()) {
+      return false;
+    }
+
+    const auto box_filename = box_art_path.empty() ? std::string {} : lower_copy(utf8_path(box_art_path).filename().string());
+    const auto icon_filename = icon_path.empty() ? std::string {} : lower_copy(utf8_path(icon_path).filename().string());
+
+    std::filesystem::path best_path;
+    std::uint64_t best_area = 0;
+
+    for (const auto &entry : std::filesystem::directory_iterator(media_dir, ec)) {
+      if (ec) {
+        break;
+      }
+      if (!entry.is_regular_file(ec)) {
+        continue;
+      }
+      const auto &candidate = entry.path();
+      if (!is_supported_backdrop_extension(candidate)) {
+        continue;
+      }
+      const auto fname = lower_copy(candidate.filename().string());
+      if ((!box_filename.empty() && fname == box_filename) ||
+          (!icon_filename.empty() && fname == icon_filename)) {
+        continue;
+      }
+      std::uint32_t w = 0;
+      std::uint32_t h = 0;
+      if (!read_image_dimensions(candidate, w, h)) {
+        continue;
+      }
+      // Require landscape hero dimensions (>= 640x360 and aspect ratio >= 1.3).
+      if (w < 640 || h < 360 || static_cast<std::uint64_t>(w) * 10ULL < static_cast<std::uint64_t>(h) * 13ULL) {
+        continue;
+      }
+      const std::uint64_t area = static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h);
+      if (area > best_area) {
+        best_area = area;
+        best_path = candidate;
+      }
+    }
+
+    if (!best_path.empty()) {
+      out_path = best_path.generic_string();
+      return true;
+    }
+    return false;
   }
 
   bool get_cover_png_for_playnite_game(const std::string &playnite_id, std::string &out_path) {

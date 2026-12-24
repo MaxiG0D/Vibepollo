@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <winsock2.h>
 #include <d3d11.h>
 #include <memory>
@@ -161,6 +162,12 @@ namespace platf::dxgi {
      * @return capture_e::ok if a new frame was claimed, capture_e::timeout otherwise.
      */
     capture_e claim_latest_frame(uint64_t &frame_id_out, uint64_t &frame_qpc_out);
+
+    /**
+     * @brief Briefly acquire the shared texture keyed mutex for a read-only GPU inspection
+     *        without mutating frame-id consumption or triggering reinit on contention.
+     */
+    bool with_shared_texture_locked(const std::function<void(ID3D11Texture2D *)> &fn);
 
     /**
      * @brief The record of which frame the shared texture holds. Null when not initialized.

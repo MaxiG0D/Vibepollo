@@ -91,7 +91,9 @@
   #include "platform/windows/display_target_borrow.h"
   #include "platform/windows/display_helper_request_policy.h"
   #include "platform/windows/display_helper_request_helpers.h"
+  #include "platform/windows/game_activity.h"
   #include "platform/windows/misc.h"
+  #include "platform/windows/playnite_integration.h"
   #include "platform/windows/virtual_display.h"
   #include "platform/windows/virtual_display_cleanup.h"
 #elif defined(__linux__)
@@ -7312,6 +7314,282 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+  void getAppBackdrop(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    auto verified_client = get_verified_cert(request);
+    if (!has_client_perm(verified_client, PERM::_all_actions)) {
+      log_permission_denied("Get AppBackdrop"sv, "List applications"sv, verified_client);
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+#ifdef _WIN32
+    auto args = request->parse_query_string();
+    const auto appid = get_arg(args, "appid", "0");
+    const auto appuuid = get_arg(args, "appuuid", "");
+    const auto current_appid = proc::proc.running();
+    const auto synthetic_control = remote_session::identify(
+      util::from_view(appid), appuuid, current_appid, remote_configured_catalogue(proc::proc.get_apps())
+    );
+    auto app_ctx = synthetic_control == remote_session::control_e::none ?
+      proc::proc.resolve_app(appid, appuuid) : std::nullopt;
+    if (!app_ctx && synthetic_control == remote_session::control_e::running_game) {
+      app_ctx = proc::proc.resolve_app(current_appid);
+    }
+
+    std::string backdrop_path;
+    if (app_ctx && !app_ctx->playnite_id.empty() &&
+        platf::playnite::get_background_image_for_playnite_game(app_ctx->playnite_id, backdrop_path)) {
+      const fs::path fs_path(
+        reinterpret_cast<const char8_t *>(backdrop_path.data()),
+        reinterpret_cast<const char8_t *>(backdrop_path.data() + backdrop_path.size())
+      );
+      std::ifstream file(fs_path, std::ios::binary);
+      if (file.is_open()) {
+        std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (!bytes.empty()) {
+          auto ext = fs_path.extension().string();
+          std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+          });
+          std::string content_type = "application/octet-stream";
+          if (ext == ".jpg" || ext == ".jpeg") {
+            content_type = "image/jpeg";
+          } else if (ext == ".png") {
+            content_type = "image/png";
+          } else if (ext == ".webp") {
+            content_type = "image/webp";
+          }
+          SimpleWeb::CaseInsensitiveMultimap headers;
+          headers.emplace("Content-Type", content_type);
+          headers.emplace("Cache-Control", "private, max-age=3600");
+          response->write(SimpleWeb::StatusCode::success_ok, bytes, headers);
+          response->close_connection_after_response = true;
+          return;
+        }
+      }
+    }
+#endif
+
+    response->write(SimpleWeb::StatusCode::client_error_not_found);
+    response->close_connection_after_response = true;
+  }
+
+  void getLaunchStatus(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    auto verified_client = get_verified_cert(request);
+    if (!has_client_perm(verified_client, PERM::_allow_view)) {
+      log_permission_denied("LaunchStatus"sv, "View stream"sv, verified_client, true);
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    const auto guard = proc::proc.active_session_guard();
+    const int current_appid = proc::proc.current_app_id();
+    const auto active_app = proc::proc.active_app_snapshot();
+    const bool has_active_app = guard.has_active_app || current_appid != 0;
+
+    std::int64_t elapsed_ms = 0;
+    if (has_active_app && guard.launch_started_at != std::chrono::steady_clock::time_point {}) {
+      elapsed_ms = std::max<std::int64_t>(
+        0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - guard.launch_started_at
+        ).count()
+      );
+    }
+
+    nlohmann::json payload;
+    payload["version"] = 1;
+    payload["app_id"] = current_appid;
+    payload["app_uuid"] = active_app ? active_app->uuid : proc::proc.get_running_app_uuid();
+    payload["app_name"] = active_app ? active_app->name : proc::proc.get_last_run_app_name();
+    payload["uses_playnite"] = guard.uses_playnite;
+    payload["elapsed_ms"] = elapsed_ms;
+    payload["blocker"] = nullptr;
+
+#ifdef _WIN32
+    auto basename_lower = [](std::string_view path) -> std::string {
+      const auto pos = path.find_last_of("\\/");
+      std::string out(pos == std::string_view::npos ? path : path.substr(pos + 1));
+      std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      return out;
+    };
+
+    auto is_transient_launcher_exe = [&](std::string_view path) -> bool {
+      const auto name = basename_lower(path);
+      return name == "steam.exe" ||
+             name == "steamwebhelper.exe" ||
+             name == "playnite.desktopapp.exe" ||
+             name == "epicgameslauncher.exe" ||
+             name == "eadesktop.exe" ||
+             name == "eabackgroundservice.exe" ||
+             name == "upc.exe" ||
+             name == "ubisoftconnect.exe" ||
+             name == "galaxyclient.exe" ||
+             name == "battle.net.exe" ||
+             name == "rockstarlauncher.exe" ||
+             name == "launcherpatcher.exe" ||
+             name == "easyanticheat.exe" ||
+             name == "easyanticheat_eos.exe" ||
+             name == "start_protected_game.exe" ||
+             name == "beservice.exe" ||
+             name == "belauncher.exe";
+    };
+
+    auto is_urgent_blocker = [&](const platf::foreground_app::state_t &fg) -> bool {
+      const auto exe = basename_lower(fg.blocker_exe);
+      return exe == "consent.exe" ||
+             exe == "werfault.exe" ||
+             fg.blocker_class == "#32770";
+    };
+
+    auto is_secure_desktop_active = []() -> bool {
+      HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+      if (!desk) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+      }
+      wchar_t name[128] = {};
+      DWORD needed = 0;
+      bool secure = false;
+      if (GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed)) {
+        std::wstring desktop_name(name);
+        std::transform(desktop_name.begin(), desktop_name.end(), desktop_name.begin(), [](wchar_t c) {
+          return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+        });
+        secure = (desktop_name == L"winlogon");
+      }
+      CloseDesktop(desk);
+      return secure;
+    };
+
+    const auto running = proc::proc.running_app_state();
+    const bool is_playnite_fullscreen = active_app && active_app->playnite_fullscreen;
+    const bool trackable = running.trackable || running.uses_playnite || is_playnite_fullscreen;
+    const auto foreground = platf::game_activity::latest_foreground_snapshot(proc::proc.display_name);
+    const bool display_transitioning = platf::game_activity::display_mode_change_in_flight();
+
+    payload["trackable"] = trackable;
+    payload["fullscreen"] = foreground.fullscreen_on_capture_display || foreground.matching_game_fullscreen;
+    payload["matches_app"] = foreground.matches_active_app;
+    payload["matching_window_seen"] = foreground.matching_window_seen;
+
+    if (!has_active_app) {
+      platf::game_activity::disarm_launch_content_probe();
+      payload["state"] = "idle";
+      payload["stage"] = "idle";
+    } else if (!trackable) {
+      platf::game_activity::disarm_launch_content_probe();
+      payload["state"] = "ready";
+      payload["stage"] = "ready";
+    } else if (is_secure_desktop_active()) {
+      platf::game_activity::disarm_launch_content_probe();
+      payload["state"] = "blocker";
+      payload["stage"] = "blocker";
+      payload["blocker"] = {
+        {"title", "User Account Control"},
+        {"exe", "consent.exe"},
+        {"classification", "secure-desktop"},
+        {"reason", "uac"},
+      };
+    } else if (is_playnite_fullscreen) {
+      if (foreground.fullscreen_on_capture_display && !foreground.shell_window && !foreground.blocker_desktop_ui) {
+        payload["state"] = "ready";
+        payload["stage"] = "ready";
+      } else {
+        payload["state"] = "launching";
+        payload["stage"] = display_transitioning ? "preparing_display" : "starting_game";
+      }
+    } else {
+      const bool game_fullscreen_ready =
+        foreground.matching_game_fullscreen ||
+        (foreground.matches_active_app && foreground.fullscreen_on_capture_display);
+      const bool game_windowed_ready =
+        elapsed_ms >= 2500 &&
+        foreground.matches_active_app &&
+        foreground.valid_window &&
+        !foreground.shell_window &&
+        !foreground.blocker_desktop_ui &&
+        !is_transient_launcher_exe(foreground.foreground_exe);
+
+      if (game_fullscreen_ready || game_windowed_ready) {
+        const auto launch_epoch_ms = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            guard.launch_started_at.time_since_epoch()
+          ).count()
+        );
+        const std::uint64_t launch_token =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(current_appid)) << 32) ^
+          (launch_epoch_ms & 0xFFFFFFFFULL);
+
+        platf::game_activity::arm_launch_content_probe(launch_token);
+        const auto probe = platf::game_activity::launch_content_probe_snapshot(launch_token);
+
+        constexpr std::int64_t kMaxBlackWaitMs = 12000;
+        constexpr std::int64_t kNoCaptureSamplesGraceMs = 2000;
+        const bool content_confirmed = probe.status == platf::game_activity::content_probe_status_e::non_black;
+        const bool black_cap_reached = probe.armed_elapsed_ms >= kMaxBlackWaitMs;
+        const bool non_wgc_fallback = probe.samples_recorded == 0 && probe.armed_elapsed_ms >= kNoCaptureSamplesGraceMs;
+
+        payload["content_ready"] = content_confirmed;
+        if (content_confirmed || black_cap_reached || non_wgc_fallback) {
+          platf::game_activity::disarm_launch_content_probe();
+          payload["state"] = "ready";
+          payload["stage"] = "ready";
+        } else {
+          payload["state"] = "launching";
+          payload["stage"] = "loading_game";
+        }
+      } else if (
+        foreground.blocker_present &&
+        !foreground.blocker_desktop_ui &&
+        !foreground.blocker_passive_overlay &&
+        !is_transient_launcher_exe(foreground.blocker_exe) &&
+        ((is_urgent_blocker(foreground) && elapsed_ms >= 2500) ||
+         (foreground.blocker_classification == "framed-application" && elapsed_ms >= 6000))
+      ) {
+        platf::game_activity::disarm_launch_content_probe();
+        payload["state"] = "blocker";
+        payload["stage"] = "blocker";
+        payload["blocker"] = {
+          {"title", foreground.blocker_title},
+          {"exe", basename_lower(foreground.blocker_exe)},
+          {"classification", foreground.blocker_classification},
+          {"reason", foreground.blocker_reason},
+        };
+      } else {
+        payload["state"] = "launching";
+        if (display_transitioning) {
+          payload["stage"] = "preparing_display";
+        } else if (foreground.matching_window_seen) {
+          payload["stage"] = "loading_game";
+        } else {
+          payload["stage"] = "starting_game";
+        }
+      }
+    }
+#else
+    payload["trackable"] = false;
+    payload["fullscreen"] = false;
+    payload["matches_app"] = has_active_app;
+    payload["matching_window_seen"] = has_active_app;
+    payload["state"] = has_active_app ? "ready" : "idle";
+    payload["stage"] = has_active_app ? "ready" : "idle";
+#endif
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    headers.emplace("Cache-Control", "no-store");
+    response->write(SimpleWeb::StatusCode::success_ok, payload.dump(), headers);
+    response->close_connection_after_response = true;
+  }
+
   bool clipboard_has_permission(const verified_client_t &client, PERM permission) {
     return has_client_perm(client, PERM::_allow_view) && has_client_perm(client, permission);
   }
@@ -8249,6 +8527,16 @@ namespace nvhttp {
       });
     };
     https_server.resource["^/appasset$"]["GET"] = appasset;
+    https_server.resource["^/api/app-backdrop$"]["GET"] = [run_discovery_nvhttp](auto resp, auto req) {
+      run_discovery_nvhttp([resp = std::move(resp), req = std::move(req)]() mutable {
+        getAppBackdrop(std::move(resp), std::move(req));
+      });
+    };
+    https_server.resource["^/api/launch-status$"]["GET"] = [run_discovery_nvhttp](auto resp, auto req) {
+      run_discovery_nvhttp([resp = std::move(resp), req = std::move(req)]() mutable {
+        getLaunchStatus(std::move(resp), std::move(req));
+      });
+    };
     https_server.resource["^/launch$"]["GET"] = [&host_audio, run_blocking_nvhttp
 #if defined(__linux__) && !defined(_WIN32)
                                                  , run_linux_start_nvhttp

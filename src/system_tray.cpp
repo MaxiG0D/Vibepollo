@@ -485,23 +485,14 @@ namespace system_tray {
       tray.notification_icon = nullptr;
       tray.icon = TRAY_ICON_PLAYING;
 
-      char msg[256];
       static char force_close_msg[256];
-      snprintf(msg, std::size(msg), "%s launched.", app_name.c_str());
       snprintf(force_close_msg, std::size(force_close_msg), "Force close [%s]", app_name.c_str());
   #ifdef _WIN32
-      auto msg_acp = utf8ToAcp(msg);
       auto force_msg_acp = utf8ToAcp(force_close_msg);
-      strncpy(msg, msg_acp.c_str(), std::size(msg) - 1);
-      msg[std::size(msg) - 1] = '\0';
       strncpy(force_close_msg, force_msg_acp.c_str(), std::size(force_close_msg) - 1);
       force_close_msg[std::size(force_close_msg) - 1] = '\0';
   #endif
-      s_notification_text = msg;
       s_tooltip = "Streaming started for " + app_name;
-      tray.notification_title = "App launched";
-      tray.notification_text = s_notification_text.c_str();
-      tray.notification_icon = TRAY_ICON_PLAYING;
       tray.tooltip = s_tooltip.c_str();
       tray.menu[2].text = force_close_msg;
       s_last_playing_app = std::move(app_name);

@@ -863,6 +863,24 @@ namespace platf::dxgi {
     return capture_e::ok;
   }
 
+  bool ipc_session_t::with_shared_texture_locked(const std::function<void(ID3D11Texture2D *)> &fn) {
+    if (!fn || !_shared_texture || !_keyed_mutex) {
+      return false;
+    }
+    const HRESULT hr = _keyed_mutex->AcquireSync(0, 20);
+    if (hr != S_OK) {
+      if (hr == WAIT_ABANDONED) {
+        (void) _keyed_mutex->ReleaseSync(0);
+      }
+      return false;
+    }
+    auto release_guard = util::fail_guard([this]() {
+      (void) _keyed_mutex->ReleaseSync(0);
+    });
+    fn(_shared_texture.get());
+    return true;
+  }
+
   void ipc_session_t::release() {
     if (_keyed_mutex) {
       const HRESULT hr = _keyed_mutex->ReleaseSync(0);

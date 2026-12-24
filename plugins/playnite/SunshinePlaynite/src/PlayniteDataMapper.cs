@@ -89,6 +89,7 @@ namespace SunshinePlaynite
                 ["pluginName"] = pluginName ?? string.Empty, ["playtimeMinutes"] = (int)(game.Playtime / 60),
                 ["lastPlayed"] = game.LastActivity.HasValue ? game.LastActivity.Value.ToString("o") : string.Empty,
                 ["boxArtPath"] = FullPath(game.CoverImage), ["iconPath"] = FullPath(game.Icon),
+                ["backgroundImagePath"] = FullPath(game.BackgroundImage),
                 ["installed"] = game.IsInstalled, ["tags"] = new string[0]
             };
         }
