@@ -935,6 +935,86 @@ TEST(DisplayHelperV2ApplyOperation, ExclusiveApplyFailureRestoresPreApplyTopolog
   EXPECT_LT(settings, topology);
 }
 
+TEST(DisplayHelperV2ApplyOperation, ExclusiveApplyAllowsZeroActiveDisplaysWhenTargetIsPresent) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.topology.clear();
+  display_device::EnumeratedDevice inactive_target;
+  inactive_target.m_device_id = "VDD-TARGET";
+  display.enumerated_devices = {inactive_target};
+
+  display_helper::v2::ApplyOperation operation(display, clock);
+  display_helper::v2::ApplyRequest request;
+  display_device::SingleDisplayConfiguration config;
+  config.m_device_id = "VDD-TARGET";
+  config.m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay;
+  request.configuration = config;
+  request.topology = display_device::ActiveTopology {{"VDD-TARGET"}};
+  request.virtual_layout = "exclusive";
+
+  display_helper::v2::CancellationSource source;
+  const auto outcome = operation.run(request, source.token());
+
+  EXPECT_EQ(outcome.status, display_helper::v2::ApplyStatus::Ok);
+  EXPECT_FALSE(outcome.exclusive_pre_apply_topology);
+  EXPECT_EQ(display.apply_calls, 1);
+  EXPECT_EQ(display.apply_topology_calls, 0);
+}
+
+TEST(DisplayHelperV2ApplyOperation, ExclusiveApplyStillRefusesUnreadableTopologyWhenActiveDeviceExistsOrTargetMissing) {
+  for (const bool has_active_device : {false, true}) {
+    SCOPED_TRACE(has_active_device);
+    FakeClock clock;
+    FakeDisplaySettings display;
+    display.topology.clear();
+    if (has_active_device) {
+      display.enumerated_devices = {make_active_device("PHYSICAL")};
+    } else {
+      display_device::EnumeratedDevice other_inactive;
+      other_inactive.m_device_id = "OTHER-INACTIVE";
+      display.enumerated_devices = {other_inactive};
+    }
+
+    display_helper::v2::ApplyOperation operation(display, clock);
+    display_helper::v2::ApplyRequest request;
+    display_device::SingleDisplayConfiguration config;
+    config.m_device_id = "VDD-TARGET";
+    config.m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay;
+    request.configuration = config;
+    request.topology = display_device::ActiveTopology {{"VDD-TARGET"}};
+    request.virtual_layout = "exclusive";
+
+    display_helper::v2::CancellationSource source;
+    const auto outcome = operation.run(request, source.token());
+
+    EXPECT_EQ(outcome.status, display_helper::v2::ApplyStatus::Fatal);
+    EXPECT_EQ(display.apply_calls, 0);
+  }
+}
+
+TEST(DisplayHelperV2ApplyOperation, ExclusiveSettingsOnlyRepairWorksWithoutPreApplyRollbackTopology) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.topology = display_device::ActiveTopology {{"VDD-TARGET"}};
+
+  display_helper::v2::ApplyOperation operation(display, clock);
+  display_helper::v2::ApplyRequest request;
+  display_device::SingleDisplayConfiguration config;
+  config.m_device_id = "VDD-TARGET";
+  config.m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay;
+  request.configuration = config;
+  request.topology = display_device::ActiveTopology {{"VDD-TARGET"}};
+  request.virtual_layout = "exclusive";
+  request.settings_only_repair = true;
+
+  display_helper::v2::CancellationSource source;
+  const auto outcome = operation.run(request, source.token());
+
+  EXPECT_EQ(outcome.status, display_helper::v2::ApplyStatus::Ok);
+  EXPECT_EQ(display.apply_calls, 1);
+  EXPECT_EQ(display.apply_topology_calls, 0);
+}
+
 TEST(DisplayHelperV2ApplyOperation, CancellationAfterRecoveryBoundarySkipsDisplayMutation) {
   FakeClock clock;
   FakeDisplaySettings display;

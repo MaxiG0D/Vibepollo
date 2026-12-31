@@ -203,6 +203,19 @@ namespace display_helper::v2 {
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       display_helper::clone_group::detach_before_apply(*display_device_, *win_api_, config.m_device_id);
+      if (!config.m_device_id.empty() &&
+          config.m_device_prep != SingleDisplayConfiguration::DevicePreparation::VerifyOnly &&
+          !display_device_->isTopologyValid(display_device_->getCurrentTopology())) {
+        if (!activate_topology_without_active_desktop(ActiveTopology {{config.m_device_id}})) {
+          BOOST_LOG(error) << "Display helper v2: failed to activate target display " << config.m_device_id
+                           << " from an inactive desktop before applying settings.";
+          return ApplyStatus::Retryable;
+        }
+        // Reset SettingsManager's in-memory baseline after bootstrapping from
+        // zero active displays so a stale cached topology from an earlier
+        // session cannot try to reactivate an unavailable physical output.
+        (void) settings_manager_->resetPersistence();
+      }
       const auto status = map_apply_result(settings_manager_->applySettings(config));
       if (status == ApplyStatus::Ok && !config.m_device_id.empty()) {
         // Keep only state verified from the active desktop after a successful
@@ -552,6 +565,9 @@ namespace display_helper::v2 {
       if (display_device_->setTopology(topology)) {
         return ApplyStatus::Ok;
       }
+      if ((!cancelled || !cancelled()) && activate_topology_without_active_desktop(topology)) {
+        return ApplyStatus::Ok;
+      }
       return ApplyStatus::VerificationFailed;
     } catch (...) {
       return ApplyStatus::Fatal;
@@ -774,8 +790,12 @@ namespace display_helper::v2 {
       return snapshot;
     }
 
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       snapshot.m_topology = display_device_->getCurrentTopology();
+      if (snapshot.m_topology.empty()) {
+        return snapshot;
+      }
 
       std::set<std::string> device_ids;
       for (const auto &group : snapshot.m_topology) {
@@ -1069,6 +1089,55 @@ namespace display_helper::v2 {
     std::lock_guard lock(settings_mutex_);
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
+      const auto devices = display_device_->enumAvailableDevices(display_device::DeviceEnumerationDetail::Minimal);
+      const bool any_active_device = std::any_of(devices.begin(), devices.end(), [](const auto &device) {
+        return device.m_info.has_value();
+      });
+
+      if (!any_active_device &&
+          !config.m_device_id.empty() &&
+          config.m_device_prep != SingleDisplayConfiguration::DevicePreparation::VerifyOnly) {
+        if (base_topology && !display_device_->isTopologyValid(*base_topology)) {
+          return {.status = ApplyStatus::InvalidRequest};
+        }
+        const auto target_it = std::find_if(devices.begin(), devices.end(), [&](const auto &device) {
+          return device.m_device_id == config.m_device_id;
+        });
+        if (target_it == devices.end()) {
+          return {.status = ApplyStatus::Retryable};
+        }
+
+        ActiveTopology new_topology;
+        if (config.m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay ||
+            !base_topology) {
+          new_topology = ActiveTopology {{config.m_device_id}};
+        } else {
+          new_topology = *base_topology;
+          const bool contains_target = std::any_of(new_topology.begin(), new_topology.end(), [&](const auto &group) {
+            return std::find(group.begin(), group.end(), config.m_device_id) != group.end();
+          });
+          if (!contains_target) {
+            new_topology.push_back({config.m_device_id});
+          }
+        }
+
+        const auto validation_status = validate_topology_with_os(new_topology);
+        if (validation_status != ApplyStatus::Ok) {
+          return {.status = validation_status};
+        }
+
+        TopologyActivationTarget activation_target;
+        activation_target.kind = DeviceTargetKind::ExplicitDevice;
+        activation_target.acceptable_device_ids.insert(config.m_device_id);
+        return ApplyPreflightOutcome {
+          .status = ApplyStatus::Ok,
+          .plan = ApplyTopologyPlan {
+            .topology = std::move(new_topology),
+            .activation_target = std::move(activation_target),
+          },
+        };
+      }
+
       // optional::value_or evaluates its fallback eagerly. Keep the supplied
       // Sunshine topology as the single preflight snapshot instead of issuing
       // another live QueryDisplayConfig call that cannot affect this branch.
@@ -1077,7 +1146,6 @@ namespace display_helper::v2 {
         return {.status = base_topology ? ApplyStatus::InvalidRequest : ApplyStatus::Retryable};
       }
 
-      const auto devices = display_device_->enumAvailableDevices(display_device::DeviceEnumerationDetail::Minimal);
       auto initial = topology::compute_initial_state(
         std::nullopt,
         topology_before,
@@ -1355,15 +1423,74 @@ namespace display_helper::v2 {
 
     UINT32 flags = SDC_VALIDATE | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE;
     LONG result = win_api_->setDisplayConfig(paths, {}, flags);
-    if (result == ERROR_GEN_FAILURE) {
-      flags = SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
-      result = win_api_->setDisplayConfig(paths, {}, flags);
+    if (result == ERROR_GEN_FAILURE || result == ERROR_INVALID_PARAMETER) {
+      const auto full_paths = display_device::win_utils::makeFullPathsForNewTopology(
+        topology, path_data, original_data->m_paths);
+      const auto &fallback_paths = full_paths.empty() ? paths : full_paths;
+      flags = SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+      result = win_api_->setDisplayConfig(fallback_paths, {}, flags);
     }
     if (result != ERROR_SUCCESS) {
       BOOST_LOG(warning) << "Display helper v2: topology validation failed: " << result;
       return ApplyStatus::InvalidRequest;
     }
     return ApplyStatus::Ok;
+  }
+
+  bool WinDisplaySettings::activate_topology_without_active_desktop(const ActiveTopology &topology) const {
+    if (!display_device_->isTopologyValid(topology)) {
+      return false;
+    }
+
+    const auto original_data = win_api_->queryDisplayConfig(display_device::QueryType::All);
+    if (!original_data) {
+      return false;
+    }
+
+    const bool any_active_path = std::any_of(
+      original_data->m_paths.begin(),
+      original_data->m_paths.end(),
+      [](const auto &path) {
+        return display_device::win_utils::isActive(path);
+      }
+    );
+    if (any_active_path) {
+      return false;
+    }
+
+    const auto path_data = display_device::win_utils::collectSourceDataForMatchingPaths(*win_api_, original_data->m_paths);
+    if (path_data.empty()) {
+      return false;
+    }
+
+    const auto paths = display_device::win_utils::makePathsForNewTopology(topology, path_data, original_data->m_paths);
+    if (paths.empty()) {
+      return false;
+    }
+
+    BOOST_LOG(info) << "Display helper v2: no active display paths reported by Windows; activating requested topology "
+                    << format_topology(topology) << " from QDC_ALL_PATHS.";
+
+    UINT32 flags = SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+    LONG result = win_api_->setDisplayConfig(paths, {}, flags);
+    if (result == ERROR_GEN_FAILURE || result == ERROR_INVALID_PARAMETER) {
+      const auto full_paths = display_device::win_utils::makeFullPathsForNewTopology(
+        topology, path_data, original_data->m_paths);
+      const auto &fallback_paths = full_paths.empty() ? paths : full_paths;
+      flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE;
+      result = win_api_->setDisplayConfig(fallback_paths, {}, flags);
+    }
+    if (result != ERROR_SUCCESS) {
+      BOOST_LOG(error) << "Display helper v2: failed to activate topology from inactive desktop: " << result;
+      return false;
+    }
+
+    const auto updated_topology = display_device_->getCurrentTopology();
+    if (!display_device_->isTopologyValid(updated_topology)) {
+      BOOST_LOG(error) << "Display helper v2: activated topology did not become readable.";
+      return false;
+    }
+    return true;
   }
 
   std::optional<std::string> WinDisplaySettings::find_primary_in_set(const std::set<std::string> &ids) const {

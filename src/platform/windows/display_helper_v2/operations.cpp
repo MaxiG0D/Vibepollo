@@ -374,15 +374,13 @@ namespace display_helper::v2 {
       outcome.display_may_have_changed = true;
       outcome.durable_recovery_attempted = true;
       outcome.staged_state_prepared = true;
-      if (exclusive && (!request.exclusive_pre_apply_topology || request.exclusive_pre_apply_topology->empty())) {
-        outcome.status = ApplyStatus::Fatal;
-        return outcome;
-      }
       outcome.status = display_.apply(*request.configuration, cancelled);
       if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
-      if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
+      if (exclusive && outcome.status != ApplyStatus::Ok &&
+          request.exclusive_pre_apply_topology && !request.exclusive_pre_apply_topology->empty() &&
+          !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after settings-only apply failure.";
         outcome.status = ApplyStatus::Fatal;
       }
@@ -424,10 +422,28 @@ namespace display_helper::v2 {
         outcome.exclusive_pre_apply_topology = display_.capture_topology();
       }
       if (!outcome.exclusive_pre_apply_topology || outcome.exclusive_pre_apply_topology->empty()) {
-        BOOST_LOG(error) << "Display helper v2: refusing Exclusive APPLY without a readable pre-APPLY topology for rollback.";
+        // When Windows currently has zero active displays (for example, a
+        // powered-off physical monitor after a failed REVERT while the virtual
+        // display is inactive), there is no active pre-APPLY topology to roll
+        // back to. Confirm via enumeration that zero displays are active and
+        // the requested target exists before proceeding without rollback state.
+        const auto enumerated = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+        const bool zero_active_with_target = enumerated &&
+          std::none_of(enumerated->begin(), enumerated->end(), [](const auto &device) {
+            return device.m_info.has_value();
+          }) &&
+          std::any_of(enumerated->begin(), enumerated->end(), [&](const auto &device) {
+            return !device.m_device_id.empty() &&
+                   boost::iequals(device.m_device_id, request.configuration->m_device_id);
+          });
+        if (!zero_active_with_target) {
+          BOOST_LOG(error) << "Display helper v2: refusing Exclusive APPLY without a readable pre-APPLY topology for rollback.";
+          outcome.exclusive_pre_apply_topology.reset();
+          outcome.status = ApplyStatus::Fatal;
+          return outcome;
+        }
+        BOOST_LOG(warning) << "Display helper v2: no active displays present before Exclusive APPLY; proceeding without a pre-APPLY rollback topology.";
         outcome.exclusive_pre_apply_topology.reset();
-        outcome.status = ApplyStatus::Fatal;
-        return outcome;
       }
     }
 
@@ -479,7 +495,9 @@ namespace display_helper::v2 {
 
     if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
-      if (exclusive && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
+      if (exclusive &&
+          outcome.exclusive_pre_apply_topology && !outcome.exclusive_pre_apply_topology->empty() &&
+          !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after cancellation.";
       }
       return outcome;
@@ -501,7 +519,9 @@ namespace display_helper::v2 {
     }
     if (clock_.now() >= request.deadline) outcome.status = ApplyStatus::Fatal;
 
-    if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
+    if (exclusive && outcome.status != ApplyStatus::Ok &&
+        outcome.exclusive_pre_apply_topology && !outcome.exclusive_pre_apply_topology->empty() &&
+        !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
       BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after apply failure.";
       outcome.status = ApplyStatus::Fatal;
     }
