@@ -92,10 +92,12 @@
   #include "platform/windows/display_helper_request_policy.h"
   #include "platform/windows/display_helper_request_helpers.h"
   #include "platform/windows/game_activity.h"
+  #include "platform/windows/launch_status_policy.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/playnite_integration.h"
   #include "platform/windows/virtual_display.h"
   #include "platform/windows/virtual_display_cleanup.h"
+  #include <tlhelp32.h>
 #elif defined(__linux__)
   #include "platform/linux/private_display.h"
   #include "platform/linux/routed_link.h"
@@ -7413,43 +7415,6 @@ namespace nvhttp {
     payload["blocker"] = nullptr;
 
 #ifdef _WIN32
-    auto basename_lower = [](std::string_view path) -> std::string {
-      const auto pos = path.find_last_of("\\/");
-      std::string out(pos == std::string_view::npos ? path : path.substr(pos + 1));
-      std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-      });
-      return out;
-    };
-
-    auto is_transient_launcher_exe = [&](std::string_view path) -> bool {
-      const auto name = basename_lower(path);
-      return name == "steam.exe" ||
-             name == "steamwebhelper.exe" ||
-             name == "playnite.desktopapp.exe" ||
-             name == "epicgameslauncher.exe" ||
-             name == "eadesktop.exe" ||
-             name == "eabackgroundservice.exe" ||
-             name == "upc.exe" ||
-             name == "ubisoftconnect.exe" ||
-             name == "galaxyclient.exe" ||
-             name == "battle.net.exe" ||
-             name == "rockstarlauncher.exe" ||
-             name == "launcherpatcher.exe" ||
-             name == "easyanticheat.exe" ||
-             name == "easyanticheat_eos.exe" ||
-             name == "start_protected_game.exe" ||
-             name == "beservice.exe" ||
-             name == "belauncher.exe";
-    };
-
-    auto is_urgent_blocker = [&](const platf::foreground_app::state_t &fg) -> bool {
-      const auto exe = basename_lower(fg.blocker_exe);
-      return exe == "consent.exe" ||
-             exe == "werfault.exe" ||
-             fg.blocker_class == "#32770";
-    };
-
     auto is_secure_desktop_active = []() -> bool {
       HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
       if (!desk) {
@@ -7469,19 +7434,94 @@ namespace nvhttp {
       return secure;
     };
 
+    auto is_steam_cold_starting = [](
+      std::chrono::steady_clock::time_point launch_started_at,
+      const std::string &playnite_id
+    ) -> bool {
+      if (!playnite_id.empty()) {
+        const auto active_games = platf::playnite::get_active_game_statuses();
+        for (const auto &game : active_games) {
+          if (game.active && boost::iequals(game.id, playnite_id)) {
+            return false;
+          }
+        }
+      }
+
+      HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if (snap == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+
+      const std::int64_t launch_elapsed_ms =
+        launch_started_at != std::chrono::steady_clock::time_point {} ?
+          std::max<std::int64_t>(
+            0,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - launch_started_at
+            ).count()
+          ) :
+          0;
+
+      FILETIME now_ft {};
+      GetSystemTimeAsFileTime(&now_ft);
+      ULARGE_INTEGER now_u {};
+      now_u.LowPart = now_ft.dwLowDateTime;
+      now_u.HighPart = now_ft.dwHighDateTime;
+
+      bool found_steam = false;
+      bool recently_started_steam = false;
+      PROCESSENTRY32W pe {};
+      pe.dwSize = sizeof(pe);
+      if (Process32FirstW(snap, &pe)) {
+        do {
+          if (_wcsicmp(pe.szExeFile, L"steam.exe") == 0) {
+            found_steam = true;
+            HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (hproc) {
+              FILETIME create_ft {}, exit_ft {}, kernel_ft {}, user_ft {};
+              if (GetProcessTimes(hproc, &create_ft, &exit_ft, &kernel_ft, &user_ft)) {
+                ULARGE_INTEGER create_u {};
+                create_u.LowPart = create_ft.dwLowDateTime;
+                create_u.HighPart = create_ft.dwHighDateTime;
+                const std::int64_t steam_age_ms =
+                  now_u.QuadPart >= create_u.QuadPart ?
+                    static_cast<std::int64_t>((now_u.QuadPart - create_u.QuadPart) / 10000ULL) :
+                    0;
+                if (steam_age_ms <= launch_elapsed_ms + 3000) {
+                  recently_started_steam = true;
+                }
+              }
+              CloseHandle(hproc);
+            }
+          }
+        } while (Process32NextW(snap, &pe));
+      }
+      CloseHandle(snap);
+
+      return !found_steam || recently_started_steam;
+    };
+
     const auto running = proc::proc.running_app_state();
     const bool is_playnite_fullscreen = active_app && active_app->playnite_fullscreen;
     const bool trackable = running.trackable || running.uses_playnite || is_playnite_fullscreen;
     const auto foreground = platf::game_activity::latest_foreground_snapshot(proc::proc.display_name);
     const bool display_transitioning = platf::game_activity::display_mode_change_in_flight();
+    const std::uint64_t launch_token =
+      has_active_app ?
+        platf::launch_status_policy::make_launch_token(current_appid, guard.launch_started_at) :
+        0;
 
     payload["trackable"] = trackable;
     payload["fullscreen"] = foreground.fullscreen_on_capture_display || foreground.matching_game_fullscreen;
     payload["matches_app"] = foreground.matches_active_app;
     payload["matching_window_seen"] = foreground.matching_window_seen;
 
+    std::string logged_blocker_exe;
+    std::uintptr_t logged_blocker_hwnd = 0;
+
     if (!has_active_app) {
       platf::game_activity::disarm_launch_content_probe();
+      platf::game_activity::clear_launch_baseline();
       payload["state"] = "idle";
       payload["stage"] = "idle";
     } else if (!trackable) {
@@ -7492,6 +7532,7 @@ namespace nvhttp {
       platf::game_activity::disarm_launch_content_probe();
       payload["state"] = "blocker";
       payload["stage"] = "blocker";
+      logged_blocker_exe = "consent.exe";
       payload["blocker"] = {
         {"title", "User Account Control"},
         {"exe", "consent.exe"},
@@ -7499,7 +7540,16 @@ namespace nvhttp {
         {"reason", "uac"},
       };
     } else if (is_playnite_fullscreen) {
-      if (foreground.fullscreen_on_capture_display && !foreground.shell_window && !foreground.blocker_desktop_ui) {
+      if (platf::launch_status_policy::is_playnite_fullscreen_ready(
+            foreground.fullscreen_on_capture_display,
+            foreground.shell_window,
+            foreground.blocker_desktop_ui,
+            foreground.valid_window,
+            foreground.foreground_exe,
+            foreground.blocker_present,
+            foreground.blocker_exe,
+            foreground.blocker_coverage_percent
+          )) {
         payload["state"] = "ready";
         payload["stage"] = "ready";
       } else {
@@ -7516,22 +7566,13 @@ namespace nvhttp {
         foreground.valid_window &&
         !foreground.shell_window &&
         !foreground.blocker_desktop_ui &&
-        !is_transient_launcher_exe(foreground.foreground_exe);
+        !platf::launch_status_policy::is_transient_launcher_exe(foreground.foreground_exe);
 
       if (game_fullscreen_ready || game_windowed_ready) {
-        const auto launch_epoch_ms = static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-            guard.launch_started_at.time_since_epoch()
-          ).count()
-        );
-        const std::uint64_t launch_token =
-          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(current_appid)) << 32) ^
-          (launch_epoch_ms & 0xFFFFFFFFULL);
-
         platf::game_activity::arm_launch_content_probe(launch_token);
         const auto probe = platf::game_activity::launch_content_probe_snapshot(launch_token);
 
-        constexpr std::int64_t kMaxBlackWaitMs = 12000;
+        constexpr std::int64_t kMaxBlackWaitMs = 18000;
         constexpr std::int64_t kNoCaptureSamplesGraceMs = 2000;
         const bool content_confirmed = probe.status == platf::game_activity::content_probe_status_e::non_black;
         const bool black_cap_reached = probe.armed_elapsed_ms >= kMaxBlackWaitMs;
@@ -7546,31 +7587,105 @@ namespace nvhttp {
           payload["state"] = "launching";
           payload["stage"] = "loading_game";
         }
-      } else if (
-        foreground.blocker_present &&
-        !foreground.blocker_desktop_ui &&
-        !foreground.blocker_passive_overlay &&
-        !is_transient_launcher_exe(foreground.blocker_exe) &&
-        ((is_urgent_blocker(foreground) && elapsed_ms >= 2500) ||
-         (foreground.blocker_classification == "framed-application" && elapsed_ms >= 6000))
-      ) {
-        platf::game_activity::disarm_launch_content_probe();
-        payload["state"] = "blocker";
-        payload["stage"] = "blocker";
-        payload["blocker"] = {
-          {"title", foreground.blocker_title},
-          {"exe", basename_lower(foreground.blocker_exe)},
-          {"classification", foreground.blocker_classification},
-          {"reason", foreground.blocker_reason},
-        };
       } else {
-        payload["state"] = "launching";
-        if (display_transitioning) {
-          payload["stage"] = "preparing_display";
-        } else if (foreground.matching_window_seen) {
-          payload["stage"] = "loading_game";
+        const auto blocker_track = platf::game_activity::observe_launch_blocker(
+          launch_token,
+          foreground.blocker_present ? foreground.blocker_hwnd : 0
+        );
+        if (blocker_track.newly_ignored_pre_launch &&
+            foreground.blocker_present &&
+            !foreground.blocker_desktop_ui &&
+            !foreground.blocker_passive_overlay &&
+            !platf::launch_status_policy::is_transient_launcher_exe(foreground.blocker_exe)) {
+          BOOST_LOG(info) << "LaunchStatus: ignoring pre-launch window exe='"
+                          << platf::launch_status_policy::basename_lower(foreground.blocker_exe)
+                          << "' title='" << foreground.blocker_title
+                          << "' hwnd=" << foreground.blocker_hwnd;
+        }
+
+        const platf::launch_status_policy::launch_blocker_eval_t blocker_eval {
+          .blocker_present = foreground.blocker_present,
+          .blocker_desktop_ui = foreground.blocker_desktop_ui,
+          .blocker_passive_overlay = foreground.blocker_passive_overlay,
+          .blocker_exe = foreground.blocker_exe,
+          .blocker_class = foreground.blocker_class,
+          .blocker_classification = foreground.blocker_classification,
+          .is_pre_launch_window = blocker_track.is_pre_launch_window,
+          .elapsed_ms = elapsed_ms,
+          .blocker_dwell_ms = blocker_track.dwell_ms,
+        };
+
+        if (platf::launch_status_policy::should_report_launch_blocker(blocker_eval)) {
+          platf::game_activity::disarm_launch_content_probe();
+          payload["state"] = "blocker";
+          payload["stage"] = "blocker";
+          logged_blocker_exe = platf::launch_status_policy::basename_lower(foreground.blocker_exe);
+          logged_blocker_hwnd = foreground.blocker_hwnd;
+          payload["blocker"] = {
+            {"title", foreground.blocker_title},
+            {"exe", logged_blocker_exe},
+            {"classification", foreground.blocker_classification},
+            {"reason", foreground.blocker_reason},
+          };
         } else {
-          payload["stage"] = "starting_game";
+          payload["state"] = "launching";
+          if (display_transitioning) {
+            payload["stage"] = "preparing_display";
+          } else if (foreground.matching_window_seen) {
+            payload["stage"] = "loading_game";
+          } else if (running.uses_playnite && !platf::playnite::is_ipc_connected()) {
+            payload["stage"] = "starting_playnite";
+          } else if (running.uses_steam && is_steam_cold_starting(guard.launch_started_at, running.playnite_id)) {
+            payload["stage"] = "starting_steam";
+          } else {
+            payload["stage"] = "starting_game";
+          }
+        }
+      }
+    }
+
+    {
+      struct launch_status_log_state_t {
+        std::uint64_t launch_token {0};
+        std::string state;
+        std::string stage;
+        std::string blocker_exe;
+        std::uintptr_t blocker_hwnd {0};
+      };
+      static std::mutex g_launch_status_log_mutex;
+      static launch_status_log_state_t g_launch_status_log_state;
+
+      const std::string state_str = payload.value("state", std::string {});
+      const std::string stage_str = payload.value("stage", std::string {});
+      bool changed = false;
+      {
+        std::scoped_lock lk(g_launch_status_log_mutex);
+        if (g_launch_status_log_state.launch_token != launch_token ||
+            g_launch_status_log_state.state != state_str ||
+            g_launch_status_log_state.stage != stage_str ||
+            g_launch_status_log_state.blocker_exe != logged_blocker_exe ||
+            g_launch_status_log_state.blocker_hwnd != logged_blocker_hwnd) {
+          g_launch_status_log_state.launch_token = launch_token;
+          g_launch_status_log_state.state = state_str;
+          g_launch_status_log_state.stage = stage_str;
+          g_launch_status_log_state.blocker_exe = logged_blocker_exe;
+          g_launch_status_log_state.blocker_hwnd = logged_blocker_hwnd;
+          changed = true;
+        }
+      }
+      if (changed) {
+        if (!logged_blocker_exe.empty()) {
+          BOOST_LOG(info) << "LaunchStatus: app_id=" << current_appid
+                          << " state=" << state_str
+                          << " stage=" << stage_str
+                          << " elapsed_ms=" << elapsed_ms
+                          << " blocker_exe='" << logged_blocker_exe
+                          << "' blocker_hwnd=" << logged_blocker_hwnd;
+        } else {
+          BOOST_LOG(info) << "LaunchStatus: app_id=" << current_appid
+                          << " state=" << state_str
+                          << " stage=" << stage_str
+                          << " elapsed_ms=" << elapsed_ms;
         }
       }
     }

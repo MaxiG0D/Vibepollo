@@ -48,6 +48,7 @@ namespace playnite_launcher {
       bool fullscreen = false;
       bool cleanup = false;
       bool focus_exit_on_first = false;
+      bool prewarm_steam = false;
     };
 
     RawArgs collect_raw_arguments(std::span<char *> args) {
@@ -62,6 +63,7 @@ namespace playnite_launcher {
       raw.focus_exit_on_first = parse_flag(args, "--focus-exit-on-first");
       raw.fullscreen = parse_flag(args, "--fullscreen");
       raw.cleanup = parse_flag(args, "--do-cleanup");
+      raw.prewarm_steam = parse_flag(args, "--prewarm-steam");
       return raw;
     }
 
@@ -106,6 +108,7 @@ namespace playnite_launcher {
     result.config.focus_exit_on_first = raw.focus_exit_on_first;
     result.config.fullscreen = raw.fullscreen;
     result.config.cleanup = raw.cleanup;
+    result.config.prewarm_steam = raw.prewarm_steam;
     apply_numeric_fields(raw, result.config);
     if (!validate_modes(result.config)) {
       std::fprintf(stderr, "playnite-launcher: missing --game-id <GUID> or --fullscreen\n");

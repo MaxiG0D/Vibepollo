@@ -15,6 +15,7 @@ namespace playnite_launcher {
     bool focus_exit_on_first = false;
     bool fullscreen = false;
     bool cleanup = false;
+    bool prewarm_steam = false;
   };
 
   struct ParseResult {

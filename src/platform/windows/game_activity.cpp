@@ -15,6 +15,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -206,6 +207,7 @@ namespace platf::game_activity {
       desktop.shell_window = sample.blocker_desktop_ui;
       desktop.fullscreen_on_capture_display = false;
       desktop.matches_active_app = false;
+      desktop.foreground_hwnd = sample.blocker_present ? sample.blocker_hwnd : 0;
       desktop.foreground_pid =
         sample.blocker_pid != 0 ? sample.blocker_pid : detection.pid;
       desktop.foreground_exe = sample.blocker_exe;
@@ -480,6 +482,105 @@ namespace platf::game_activity {
       out.status = content_probe_status_e::waiting_settle;
     } else {
       out.status = content_probe_status_e::black;
+    }
+    return out;
+  }
+
+  namespace {
+    struct launch_blocker_state_t {
+      bool has_baseline {false};
+      std::uint64_t launch_token {0};
+      std::unordered_set<std::uintptr_t> pre_launch_hwnds;
+      std::unordered_set<std::uintptr_t> logged_pre_launch_hwnds;
+      std::uintptr_t active_blocker_hwnd {0};
+      std::chrono::steady_clock::time_point blocker_first_seen_at {};
+    };
+
+    std::mutex g_launch_blocker_mutex;
+    launch_blocker_state_t g_launch_blocker;
+
+    std::unordered_set<std::uintptr_t> snapshot_visible_top_level_hwnds() {
+      std::unordered_set<std::uintptr_t> hwnds;
+      EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
+        if (hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+          auto *out = reinterpret_cast<std::unordered_set<std::uintptr_t> *>(param);
+          out->insert(reinterpret_cast<std::uintptr_t>(hwnd));
+        }
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&hwnds));
+      return hwnds;
+    }
+  }  // namespace
+
+  void record_launch_baseline(const std::uint64_t launch_token) {
+    {
+      std::scoped_lock lock {g_launch_blocker_mutex};
+      if (g_launch_blocker.has_baseline && g_launch_blocker.launch_token == launch_token) {
+        return;
+      }
+    }
+
+    auto hwnds = snapshot_visible_top_level_hwnds();
+
+    std::scoped_lock lock {g_launch_blocker_mutex};
+    if (g_launch_blocker.has_baseline && g_launch_blocker.launch_token == launch_token) {
+      return;
+    }
+    const auto baseline_count = hwnds.size();
+    g_launch_blocker = launch_blocker_state_t {};
+    g_launch_blocker.has_baseline = true;
+    g_launch_blocker.launch_token = launch_token;
+    g_launch_blocker.pre_launch_hwnds = std::move(hwnds);
+    BOOST_LOG(debug) << "LaunchStatus: recorded pre-launch window baseline (token=" << launch_token
+                     << ", visible_windows=" << baseline_count << ")";
+  }
+
+  void clear_launch_baseline() {
+    std::scoped_lock lock {g_launch_blocker_mutex};
+    g_launch_blocker = launch_blocker_state_t {};
+  }
+
+  launch_blocker_tracking_t observe_launch_blocker(
+    const std::uint64_t launch_token,
+    const std::uintptr_t blocker_hwnd
+  ) {
+    if (blocker_hwnd == 0) {
+      std::scoped_lock lock {g_launch_blocker_mutex};
+      if (g_launch_blocker.has_baseline && g_launch_blocker.launch_token == launch_token) {
+        g_launch_blocker.active_blocker_hwnd = 0;
+        g_launch_blocker.blocker_first_seen_at = {};
+      }
+      return {};
+    }
+
+    bool need_baseline = false;
+    {
+      std::scoped_lock lock {g_launch_blocker_mutex};
+      need_baseline = !g_launch_blocker.has_baseline || g_launch_blocker.launch_token != launch_token;
+    }
+    if (need_baseline) {
+      record_launch_baseline(launch_token);
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock {g_launch_blocker_mutex};
+    launch_blocker_tracking_t out;
+    if (g_launch_blocker.pre_launch_hwnds.contains(blocker_hwnd)) {
+      out.is_pre_launch_window = true;
+      out.newly_ignored_pre_launch = g_launch_blocker.logged_pre_launch_hwnds.insert(blocker_hwnd).second;
+    }
+
+    if (g_launch_blocker.active_blocker_hwnd != blocker_hwnd) {
+      g_launch_blocker.active_blocker_hwnd = blocker_hwnd;
+      g_launch_blocker.blocker_first_seen_at = now;
+      out.dwell_ms = 0;
+    } else {
+      out.dwell_ms = std::max<std::int64_t>(
+        0,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+          now - g_launch_blocker.blocker_first_seen_at
+        ).count()
+      );
     }
     return out;
   }

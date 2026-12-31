@@ -106,4 +106,17 @@ namespace platf::game_activity {
   void record_launch_content_sample(bool non_black, std::uint32_t non_black_hits, std::uint32_t total_samples);
   content_probe_snapshot_t launch_content_probe_snapshot(std::uint64_t launch_token);
 
+  struct launch_blocker_tracking_t {
+    bool is_pre_launch_window {false};
+    std::int64_t dwell_ms {0};
+    bool newly_ignored_pre_launch {false};
+  };
+
+  void record_launch_baseline(std::uint64_t launch_token);
+  void clear_launch_baseline();
+  launch_blocker_tracking_t observe_launch_blocker(
+    std::uint64_t launch_token,
+    std::uintptr_t blocker_hwnd
+  );
+
 }  // namespace platf::game_activity

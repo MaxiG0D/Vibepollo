@@ -537,6 +537,7 @@ namespace platf::foreground_app {
         !window_is_cloaked(hwnd) &&
         window_has_visible_alpha(hwnd);
       if (state.valid_window) {
+        state.foreground_hwnd = reinterpret_cast<std::uintptr_t>(hwnd);
         if (capture_rect) {
           state.fullscreen_on_capture_display =
             foreground_window_is_fullscreen_on_capture_display(hwnd, *capture_rect);
@@ -622,6 +623,7 @@ namespace platf::foreground_app {
       const auto populate_blocker = [&](const visible_window_t &blocker, const bool passive_overlay) {
         state.blocker_present = true;
         state.blocker_pid = blocker.pid;
+        state.blocker_hwnd = reinterpret_cast<std::uintptr_t>(blocker.hwnd);
         state.blocker_exe = blocker.executable;
         state.blocker_class = blocker.class_name;
         state.blocker_title = blocker.title;
@@ -672,6 +674,7 @@ namespace platf::foreground_app {
         state.shell_window = false;
         state.fullscreen_on_capture_display = true;
         state.matches_active_app = true;
+        state.foreground_hwnd = reinterpret_cast<std::uintptr_t>(visible_game.hwnd);
         state.foreground_pid = visible_game.pid;
         state.foreground_exe = visible_game.executable;
         state.active_app_exe =

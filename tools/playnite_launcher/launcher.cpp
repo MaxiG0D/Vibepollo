@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 #include <windows.h>
+#include <tlhelp32.h>
 
 using namespace std::chrono_literals;
 
@@ -101,6 +102,148 @@ namespace playnite_launcher {
           BOOST_LOG(warning) << "Failed to launch playnite:// via detached CreateProcess";
         }
       }
+    }
+
+    bool read_reg_dword(HKEY root, const wchar_t *subkey, const wchar_t *value_name, DWORD &out) {
+      DWORD value = 0;
+      DWORD size = sizeof(value);
+      const LONG rc = RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size
+      );
+      if (rc != ERROR_SUCCESS) {
+        return false;
+      }
+      out = value;
+      return true;
+    }
+
+    std::wstring read_reg_string(HKEY root, const wchar_t *subkey, const wchar_t *value_name) {
+      DWORD bytes = 0;
+      LONG rc = RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_SZ,
+        nullptr,
+        nullptr,
+        &bytes
+      );
+      if (rc != ERROR_SUCCESS || bytes <= sizeof(wchar_t)) {
+        return {};
+      }
+      std::wstring out(bytes / sizeof(wchar_t), L'\0');
+      rc = RegGetValueW(
+        root,
+        subkey,
+        value_name,
+        RRF_RT_REG_SZ,
+        nullptr,
+        out.data(),
+        &bytes
+      );
+      if (rc != ERROR_SUCCESS) {
+        return {};
+      }
+      while (!out.empty() && out.back() == L'\0') {
+        out.pop_back();
+      }
+      return out;
+    }
+
+    bool is_steam_logged_in(DWORD *out_pid, DWORD *out_user) {
+      DWORD pid = 0;
+      DWORD active_user = 0;
+      const bool has_pid = read_reg_dword(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"PID", pid);
+      const bool has_user = read_reg_dword(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", active_user);
+      if (out_pid) {
+        *out_pid = has_pid ? pid : 0;
+      }
+      if (out_user) {
+        *out_user = has_user ? active_user : 0;
+      }
+      if (!has_pid || !has_user || pid == 0 || active_user == 0) {
+        return false;
+      }
+
+      HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+      if (!proc) {
+        return false;
+      }
+      DWORD exit_code = 0;
+      const bool alive = GetExitCodeProcess(proc, &exit_code) != FALSE && exit_code == STILL_ACTIVE;
+      CloseHandle(proc);
+      return alive;
+    }
+
+    std::wstring find_steam_exe_path() {
+      auto file_exists = [](const std::wstring &path) -> bool {
+        if (path.empty()) {
+          return false;
+        }
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+      };
+
+      std::wstring candidate = read_reg_string(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamExe");
+      if (!candidate.empty()) {
+        std::replace(candidate.begin(), candidate.end(), L'/', L'\\');
+        if (file_exists(candidate)) {
+          return candidate;
+        }
+      }
+
+      std::wstring install_path = read_reg_string(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath");
+      if (!install_path.empty()) {
+        std::replace(install_path.begin(), install_path.end(), L'/', L'\\');
+        while (!install_path.empty() && install_path.back() == L'\\') {
+          install_path.pop_back();
+        }
+        candidate = install_path + L"\\steam.exe";
+        if (file_exists(candidate)) {
+          return candidate;
+        }
+      }
+
+      candidate = L"C:\\Program Files (x86)\\Steam\\steam.exe";
+      if (file_exists(candidate)) {
+        return candidate;
+      }
+      return {};
+    }
+
+    bool has_steam_auto_login_user() {
+      const auto user = read_reg_string(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"AutoLoginUser");
+      return !user.empty();
+    }
+
+    bool is_steam_process_running() {
+      HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if (snap == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+      bool found = false;
+      PROCESSENTRY32W pe {};
+      pe.dwSize = sizeof(pe);
+      if (Process32FirstW(snap, &pe)) {
+        do {
+          if (_wcsicmp(pe.szExeFile, L"steam.exe") == 0) {
+            found = true;
+            break;
+          }
+        } while (Process32NextW(snap, &pe));
+      }
+      CloseHandle(snap);
+      return found;
+    }
+
+    bool start_steam_silent_detached(const std::wstring &steam_exe) {
+      return playnite::launch_executable_detached_parented_with_args(steam_exe, L"-silent");
     }
 
     int64_t steady_to_millis(std::chrono::steady_clock::time_point tp) {
@@ -1261,18 +1404,93 @@ namespace playnite_launcher {
 
       client.start();
 
+      bool steam_prewarm_needed = false;
+      std::chrono::steady_clock::time_point steam_prewarm_started {};
+      if (config.prewarm_steam) {
+        DWORD steam_pid = 0;
+        DWORD steam_user = 0;
+        if (is_steam_logged_in(&steam_pid, &steam_user)) {
+          BOOST_LOG(info) << "Steam prewarm: Steam already running and logged in (pid="
+                          << steam_pid << ", user=" << steam_user << ")";
+        } else {
+          steam_prewarm_needed = true;
+          steam_prewarm_started = std::chrono::steady_clock::now();
+          if (!is_steam_process_running()) {
+            const auto steam_exe = find_steam_exe_path();
+            if (!steam_exe.empty()) {
+              BOOST_LOG(info) << "Steam prewarm: starting Steam silently from '"
+                              << platf::dxgi::wide_to_utf8(steam_exe) << "'";
+              if (!start_steam_silent_detached(steam_exe)) {
+                BOOST_LOG(warning) << "Steam prewarm: failed to start Steam silently";
+              }
+            } else {
+              BOOST_LOG(warning) << "Steam prewarm: steam.exe not found; skipping pre-launch";
+              steam_prewarm_needed = false;
+            }
+          } else {
+            BOOST_LOG(info) << "Steam prewarm: steam.exe already starting; waiting for login";
+          }
+        }
+      }
+
       if (!config.game_id.empty()) {
         ensure_playnite_open();
       }
 
       auto start_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
-      while (!client.is_active() && std::chrono::steady_clock::now() < start_deadline) {
+      while (!client.is_active() && !should_exit.load() && std::chrono::steady_clock::now() < start_deadline) {
         std::this_thread::sleep_for(50ms);
+      }
+      if (should_exit.load()) {
+        client.stop();
+        return 0;
       }
       if (!client.is_active()) {
         BOOST_LOG(error) << "IPC did not become active; exiting";
         client.stop();
         return 3;
+      }
+
+      if (steam_prewarm_needed && !got_started.load(std::memory_order_acquire)) {
+        if (has_steam_auto_login_user()) {
+          const auto prewarm_deadline = steam_prewarm_started + 20s;
+          bool steam_ready = false;
+          DWORD steam_pid = 0;
+          DWORD steam_user = 0;
+          while (!should_exit.load() && !got_started.load(std::memory_order_acquire)) {
+            if (is_steam_logged_in(&steam_pid, &steam_user)) {
+              steam_ready = true;
+              break;
+            }
+            if (std::chrono::steady_clock::now() >= prewarm_deadline) {
+              break;
+            }
+            std::this_thread::sleep_for(200ms);
+          }
+          if (should_exit.load()) {
+            BOOST_LOG(info) << "Steam prewarm: cancelled by stop/exit request";
+            client.stop();
+            return 0;
+          }
+          if (steam_ready) {
+            for (int i = 0; i < 5 && !should_exit.load(); ++i) {
+              std::this_thread::sleep_for(100ms);
+            }
+            if (should_exit.load()) {
+              client.stop();
+              return 0;
+            }
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - steam_prewarm_started
+            ).count();
+            BOOST_LOG(info) << "Steam prewarm: ready after " << elapsed_ms
+                            << "ms (pid=" << steam_pid << ", user=" << steam_user << ")";
+          } else if (!got_started.load(std::memory_order_acquire)) {
+            BOOST_LOG(warning) << "Steam prewarm: timed out after 20s waiting for Steam login; proceeding with Playnite launch";
+          }
+        } else {
+          BOOST_LOG(warning) << "Steam prewarm: AutoLoginUser is empty; proceeding with Playnite launch without waiting";
+        }
       }
 
       if (waveform_requested) {

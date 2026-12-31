@@ -26,6 +26,8 @@ namespace platf::foreground_app {
     bool tracks_active_app_window {false};
     DWORD foreground_pid {0};
     DWORD blocker_pid {0};
+    std::uintptr_t foreground_hwnd {0};
+    std::uintptr_t blocker_hwnd {0};
     RECT blocker_rect {};
     double blocker_coverage_percent {0.0};
     bool matching_window_seen {false};

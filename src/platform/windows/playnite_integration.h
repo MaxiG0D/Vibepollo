@@ -31,6 +31,11 @@ namespace platf::playnite {
   bool is_active();
 
   /**
+   * @brief Lightweight thread-safe alias for `is_active()` indicating Playnite IPC connection state.
+   */
+  bool is_ipc_connected();
+
+  /**
    * @brief Ensure the IPC client is started for API access.
    * Call this before any API operation that needs fresh Playnite data.
    * The client will automatically stop after inactivity.

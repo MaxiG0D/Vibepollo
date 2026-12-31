@@ -82,6 +82,7 @@ namespace proc {
     bool has_active_app {false};
     bool trackable {false};
     bool uses_playnite {false};
+    bool uses_steam {false};
     std::string playnite_id;
     std::string name;
     std::string command;

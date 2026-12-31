@@ -1120,6 +1120,10 @@ namespace platf::playnite {
     return false;
   }
 
+  bool is_ipc_connected() {
+    return is_active();
+  }
+
   void ensure_client_for_api() {
     auto inst = g_instance.load(std::memory_order_acquire);
     if (inst) {

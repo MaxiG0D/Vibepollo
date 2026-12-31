@@ -85,6 +85,8 @@ namespace proc {
     std::string lutris_directory;
     // When present, this app should be launched via Playnite instead of direct cmd.
     std::string playnite_id;
+    std::string playnite_plugin_id;
+    std::string playnite_plugin_name;
     // When true, launch Playnite in fullscreen mode via the helper.
     bool playnite_fullscreen;
     bool frame_gen_limiter_fix;

@@ -71,7 +71,9 @@
   #include "platform/windows/dualsense_launch_policy.h"
   #include "platform/windows/display.h"
   #include "platform/windows/frame_limiter.h"
+  #include "platform/windows/game_activity.h"
   #include "platform/windows/ipc/misc_utils.h"
+  #include "platform/windows/launch_status_policy.h"
   #include "platform/windows/lossless_scaling_paths.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/playnite_integration.h"
@@ -2609,6 +2611,19 @@ namespace proc {
 
     _env["APOLLO_APP_STATUS"] = "RUNNING";
 
+#ifdef _WIN32
+    {
+      const auto launch_started_at = std::chrono::steady_clock::now();
+      {
+        std::scoped_lock lk(_apps_mutex);
+        _app_launch_time = launch_started_at;
+      }
+      platf::game_activity::record_launch_baseline(
+        platf::launch_status_policy::make_launch_token(_app_id.load(), launch_started_at)
+      );
+    }
+#endif
+
     for (auto &cmd : _app.detached) {
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(cmd, _env) :
@@ -2716,6 +2731,9 @@ namespace proc {
         } catch (...) {}
         // Pass focus attempts from config so the helper can try to bring Playnite/game to foreground
         cmd += managed_app_focus::launcher_arguments(managed_app_focus::settings);
+        if (platf::launch_status_policy::is_steam_app_metadata(_app.playnite_plugin_id, _app.playnite_plugin_name, _app.cmd)) {
+          cmd += " --prewarm-steam";
+        }
         std::error_code fec;
         boost::filesystem::path wd;  // empty wd
         _process = platf::run_command(false, true, cmd, wd, _env, _pipe.get(), fec, &_process_group);
@@ -2892,7 +2910,9 @@ namespace proc {
         steam ? _app.steam_install_dir : _app.lutris_directory}, managed_app_focus::settings);
     }
 
+#ifndef _WIN32
     _app_launch_time = std::chrono::steady_clock::now();
+#endif
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     system_tray::update_tray_playing(_app.name);
@@ -3339,6 +3359,11 @@ namespace proc {
 
     state.trackable = !placebo && (_process || _process_group);
     state.uses_playnite = !_app.playnite_id.empty();
+    state.uses_steam = platf::launch_status_policy::is_steam_app_metadata(
+      _app.playnite_plugin_id,
+      _app.playnite_plugin_name,
+      _app.cmd
+    );
     state.playnite_id = _app.playnite_id;
     state.name = _app.name;
     state.command = _app.cmd;
@@ -3690,6 +3715,7 @@ namespace proc {
     _app_id = -1;
     _app_metadata.publish(nullptr, 0);
 #ifdef _WIN32
+    platf::game_activity::clear_launch_baseline();
     // A suspended application owns its limiter independently of RTSP/WebRTC.
     // Drop that lifetime under the stream lifecycle gate before restoring config;
     // live transports still defer provider restoration until their final stop.
@@ -5049,6 +5075,22 @@ namespace proc {
             ctx.playnite_id = parse_env_val(this_env, app_node["playnite-id"].get<std::string>());
           } catch (...) {
             ctx.playnite_id.clear();
+          }
+        }
+        ctx.playnite_plugin_id.clear();
+        if (app_node.contains("playnite-plugin-id") && app_node["playnite-plugin-id"].is_string()) {
+          try {
+            ctx.playnite_plugin_id = parse_env_val(this_env, app_node["playnite-plugin-id"].get<std::string>());
+          } catch (...) {
+            ctx.playnite_plugin_id.clear();
+          }
+        }
+        ctx.playnite_plugin_name.clear();
+        if (app_node.contains("playnite-plugin-name") && app_node["playnite-plugin-name"].is_string()) {
+          try {
+            ctx.playnite_plugin_name = parse_env_val(this_env, app_node["playnite-plugin-name"].get<std::string>());
+          } catch (...) {
+            ctx.playnite_plugin_name.clear();
           }
         }
         ctx.playnite_fullscreen = false;
